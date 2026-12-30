@@ -1,0 +1,17 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Only these Google accounts can open the app. Replace with your own addresses.
+    function allowed() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email in [
+          'REPLACE-WITH-YOUR-EMAIL@example.com'
+        ];
+    }
+    match /{collection}/{id} {
+      allow read, write: if allowed()
+        && collection in ['staff', 'tasks', 'items', 'incubatees', 'reviews', 'attendance', 'settings'];
+    }
+  }
+}
