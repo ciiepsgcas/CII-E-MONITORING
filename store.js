@@ -1,14 +1,13 @@
-// Where the records are kept.
-// - firebase-applet-config.json filled in: Firestore, shared, with Google sign-in.
-// - left empty: this browser only, so the app can be tried before Firebase is connected.
+// Where the records are kept, and who is logged in.
+// - firebase-applet-config.json filled in: Firestore with email and password logins.
+// - left empty: trial mode, this browser only, no logins.
 import config from '../firebase-applet-config.json';
 
 const shared = Boolean(config.apiKey && config.projectId);
-let user = null, waiting = false, auth = null, fb = null;
+let auth, au, fs, db, appMod, member = null;
 
 export const isShared = () => shared;
-export const needsSignIn = () => waiting;
-export const who = () => user?.email || '';
+export const currentEmail = () => auth?.currentUser?.email || '';
 
 export function saveFile({ filename, data }) {
   const a = document.createElement('a');
@@ -20,52 +19,79 @@ export function saveFile({ filename, data }) {
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
 
-export async function signIn() {
-  const google = new fb.GoogleAuthProvider();
-  google.setCustomParameters({ prompt: 'select_account' });
-  await fb.signInWithPopup(auth, google);
+// ---- logging in ----
+export async function logIn(email, password) {
+  await au.signInWithEmailAndPassword(auth, email, password);
   location.reload();
 }
-export async function signOutNow() {
-  await fb.signOut(auth);
+export async function logOut() {
+  await au.signOut(auth);
   location.reload();
 }
+export const sendReset = email => au.sendPasswordResetEmail(auth, email);
 
-export async function openStore(onProblem) {
-  return shared ? openFirestore(onProblem) : openLocal();
-}
-
-async function openFirestore(onProblem) {
-  const [app, au, fs] = await Promise.all([import('firebase/app'), import('firebase/auth'), import('firebase/firestore')]);
-  fb = au;
-  const a = app.initializeApp(config);
-  auth = au.getAuth(a);
-  const db = fs.getFirestore(a, config.firestoreDatabaseId || '(default)');
-  await auth.authStateReady();
-  user = auth.currentUser;
-  if (!user) {
-    waiting = true;
-    onProblem('Use the Google account that has been given access to this app.');
-    return null;
+export async function changePassword(oldOne, newOne) {
+  const user = auth.currentUser;
+  await au.reauthenticateWithCredential(user, au.EmailAuthProvider.credential(user.email, oldOne));
+  await au.updatePassword(user, newOne);
+  if (member.temp) {
+    await fs.updateDoc(fs.doc(db, 'members', user.uid), { temp: false });
+    member.temp = false;
   }
-  // The app understands these two codes; everything else reads as a connection problem.
+}
+
+// ---- manager: logins for staff ----
+// A second Firebase app makes the account, so the manager stays logged in.
+export async function createLogin(staff, email, password) {
+  const maker = appMod.initializeApp(config, 'maker-' + Date.now());
+  try {
+    const makerAuth = au.initializeAuth(maker, { persistence: au.inMemoryPersistence });
+    const { user } = await au.createUserWithEmailAndPassword(makerAuth, email, password);
+    try {
+      await fs.setDoc(fs.doc(db, 'members', user.uid), { email, staff, role: 'staff', active: true, temp: true });
+    } catch (e) {
+      await au.deleteUser(user).catch(() => {});
+      throw e;
+    }
+  } finally {
+    await appMod.deleteApp(maker).catch(() => {});
+  }
+}
+export const setLogin = (uid, active) => fs.updateDoc(fs.doc(db, 'members', uid), { active });
+
+// ---- opening ----
+export async function openStore() {
+  if (!shared) return { state: 'ready', db: openLocal(), member: null };
+  [appMod, au, fs] = await Promise.all([import('firebase/app'), import('firebase/auth'), import('firebase/firestore')]);
+  const app = appMod.initializeApp(config);
+  auth = au.getAuth(app);
+  db = fs.getFirestore(app, config.firestoreDatabaseId || '(default)');
+  await auth.authStateReady();
+  const user = auth.currentUser;
+  if (!user) return { state: 'signin' };
+  const snap = await fs.getDoc(fs.doc(db, 'members', user.uid));
+  if (!snap.exists()) return { state: 'blocked', reason: 'This login has not been given access yet. Ask the Incubation Manager.' };
+  member = { ...snap.data() };
+  if (member.active !== true) return { state: 'blocked', reason: 'This login has been turned off. Ask the Incubation Manager.' };
+  return { state: 'ready', db: firestoreDb(), member };
+}
+
+function firestoreDb() {
+  // The app understands these codes; everything else reads as a connection problem.
   const fail = e => { throw { code: { 'permission-denied': 'invalid_argument', 'resource-exhausted': 'quota_exceeded' }[e.code] || 'unavailable' }; };
   const online = () => { if (!navigator.onLine) throw { code: 'unavailable' }; };
+  const wrap = d => ({ id: d.id, exists: d.exists(), data: () => d.data() });
+  const build = (name, p) => fs.query(fs.collection(db, name), ...p.where.map(w => fs.where(...w)), ...(p.order ? [fs.orderBy(...p.order)] : []), ...(p.max ? [fs.limit(p.max)] : []));
   return {
     doc: path => ({
       set: async body => { online(); await fs.setDoc(fs.doc(db, path), body).catch(fail); },
       delete: async () => { online(); await fs.deleteDoc(fs.doc(db, path)).catch(fail); },
+      onSnapshot: (next, error) => fs.onSnapshot(fs.doc(db, path), d => next(wrap(d)), error),
     }),
-    collection: name => query(parts => (next, error) => fs.onSnapshot(
-      fs.query(fs.collection(db, name), ...(parts.order ? [fs.orderBy(...parts.order)] : []), fs.limit(parts.max)),
-      snap => next({ docs: snap.docs.map(d => ({ id: d.id, data: () => d.data() })) }),
-      e => {
-        error(e);
-        if (e.code === 'permission-denied') {
-          waiting = true;
-          onProblem(`${user.email} does not have access. Ask the app owner to add this address, or sign in with another account.`);
-        }
-      })),
+    collection: name => query({
+      watch: (p, next, error) => fs.onSnapshot(build(name, p), s => next({ docs: s.docs.map(wrap) }), error),
+      all: async () => (await fs.getDocs(build(name, { where: [] }))).docs.map(wrap),
+    }),
   };
 }
 
@@ -73,29 +99,34 @@ function openLocal() {
   const KEY = 'ciie-monitoring', listeners = [];
   let all = {};
   try { all = JSON.parse(localStorage.getItem(KEY)) || {}; } catch { /* starts empty */ }
+  const tell = () => listeners.forEach(f => f());
   const write = next => {
     try { localStorage.setItem(KEY, JSON.stringify(next)); } catch { throw { code: 'quota_exceeded' }; }
     all = next;
-    listeners.forEach(f => f());
+    tell();
   };
-  addEventListener('storage', e => { if (e.key === KEY) { all = JSON.parse(e.newValue || '{}'); listeners.forEach(f => f()); } });
+  addEventListener('storage', e => { if (e.key === KEY) { all = JSON.parse(e.newValue || '{}'); tell(); } });
+  const docs = (name, where = []) => Object.keys(all)
+    .filter(k => k.startsWith(name + '/') && where.every(([f, , v]) => all[k][f] === v))
+    .map(k => ({ id: k.slice(name.length + 1), exists: true, data: () => all[k] }));
   return {
     doc: path => ({
       set: async body => write({ ...all, [path]: body }),
       delete: async () => { const { [path]: _, ...rest } = all; write(rest); },
     }),
-    collection: name => query(() => next => {
-      const send = () => next({ docs: Object.keys(all).filter(k => k.startsWith(name + '/')).map(k => ({ id: k.slice(name.length + 1), data: () => all[k] })) });
-      listeners.push(send);
-      setTimeout(send);
+    collection: name => query({
+      watch: (p, next) => { const send = () => next({ docs: docs(name, p.where) }); listeners.push(send); setTimeout(send); },
+      all: async () => docs(name),
     }),
   };
 }
 
-function query(subscribe, parts = { max: 1000 }) {
+function query(source, p = { where: [], max: 1000 }) {
   return {
-    orderBy: (...order) => query(subscribe, { ...parts, order }),
-    limit: max => query(subscribe, { ...parts, max }),
-    onSnapshot: (next, error) => subscribe(parts)(next, error),
+    where: (...w) => query(source, { ...p, where: [...p.where, w] }),
+    orderBy: (...order) => query(source, { ...p, order }),
+    limit: max => query(source, { ...p, max }),
+    onSnapshot: (next, error) => source.watch(p, next, error),
+    getAll: () => source.all(),
   };
 }
